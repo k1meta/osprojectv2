@@ -42,17 +42,18 @@ Charts (optional): `pip install matplotlib`, then `python bench/plot.py`.
 Build once, then start `build/dashboard.exe` by double-clicking it (or `make ui`).
 It opens a page in the browser. No terminal, no other software needed.
 
-- **Live pool**: producers, queue slots and workers of a real pool, with buttons to
-  submit tasks, pause, wait, shut down and restart, and ready-made scenarios. Click
-  anything for details.
-- **Benchmark race**: sequential, thread per task and pool, timed on the spot.
-- **Saved results**: charts of `results/bench.csv`.
+- **Experiment**: choose a workload (number of tasks, length of one task, CPU
+  arithmetic or sleeping as simulated I/O) and up to six worker counts. The same
+  tasks run once per worker count, each time on a new pool, and the page compares
+  the runs: total time, speedup, an ideal time, how busy the workers were, and a
+  timeline of what every worker ran. Four ready-made examples show CPU-bound and
+  I/O-bound work, too few tasks, and tasks that split unevenly.
 - **Tests**: runs the library tests (`build/test`).
 
-Everything shown comes from the C library. The web server is also C
-(`ui/dashboard.c`), runs on its own pool from this library, and accepts connections
-from this computer only. **Quit** ends it; it also ends 3 minutes after the page is
-closed. Keep the program in the `build` folder, since it reads files of the project.
+Everything shown comes from the C library (`ui/sweep.c` runs the experiment). The
+web server is also C (`ui/dashboard.c`), runs on its own pool from this library,
+and accepts connections from this computer only. **Quit** ends it; it also ends 3
+minutes after the page is closed. Keep the program in the `build` folder, since it reads files of the project.
 
 ## Use it in another program
 

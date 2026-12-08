@@ -2,11 +2,11 @@
  * dashboard: shows the library at work in a web browser.
  *
  * A small HTTP server for this computer only. Each connection is a task on a
- * threadpool, so the library also serves its own user interface. The pool being
- * watched is a separate one, in sim.c. The page itself is ui/index.html.
+ * threadpool, so the library also serves its own user interface. The pools of
+ * the experiment are separate ones, in sweep.c. The page is ui/index.html.
  */
 #ifdef _WIN32
-#define _WIN32_WINNT 0x0600
+#define _WIN32_WINNT 0x0602
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
@@ -28,8 +28,8 @@ typedef int sock;
 #define SEND_FLAGS MSG_NOSIGNAL
 #endif
 
-#include "sim.h"
 #include "strategies.h"
+#include "sweep.h"
 #include "threadpool.h"
 
 #include <pthread.h>
@@ -51,11 +51,6 @@ static int port;
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
 static double last_request;
 static int quitting;
-static struct {
-    int running, stage; /* stage: strategies finished */
-    long tasks, us, workers;
-    double seconds[3], stage_started;
-} bench;
 static struct {
     int running, finished, exit_code;
 } tests;
@@ -80,31 +75,7 @@ static int spawn(void *(*fn)(void *))
     return 0;
 }
 
-/* ---- background jobs: benchmark race and unit tests ---------------------- */
-
-static void stage_done(int i, double seconds)
-{
-    pthread_mutex_lock(&state_lock);
-    bench.seconds[i] = seconds;
-    bench.stage = i + 1;
-    bench.stage_started = now();
-    pthread_mutex_unlock(&state_lock);
-}
-
-static void *bench_main(void *arg)
-{
-    (void)arg;
-    size_t n = (size_t)bench.tasks, workers = (size_t)bench.workers;
-    set_work(bench.us);
-    stage_done(0, run_sequential(cpu_task, n));
-    stage_done(1, run_thread_per_task(cpu_task, n));
-    stage_done(2, run_pool(cpu_task, n, workers));
-    pthread_mutex_lock(&state_lock);
-    bench.running = 0;
-    pthread_mutex_unlock(&state_lock);
-    sim_release(); /* last: the next benchmark may start right after */
-    return NULL;
-}
+/* ---- background job: unit tests ---------------------------------------- */
 
 /* Runs build/test with its output in build/test.log. Returns its exit status. */
 static int run_test_program(void)
@@ -193,14 +164,13 @@ static void respond_file(sock s, const char *path, const char *type)
         fclose(f);
 }
 
-/* The result of a sim_ function as a response. */
+/* 0 as ok, anything else as busy. */
 static void respond_rc(sock s, int rc)
 {
     if (rc == 0)
         respond_text(s, 200, "ok");
     else
-        respond_text(s, 409, "Not possible right now: the pool is stopped, "
-                             "shutting down, or busy.");
+        respond_text(s, 409, "Busy: wait for the experiment or the tests to finish.");
 }
 
 /* Reads an integer parameter. If it is missing, not a number or out of range,
@@ -224,48 +194,53 @@ static int param(const char *query, const char *name, int min, int max, int *ok)
     return min;
 }
 
-static void get_bench(sock s)
+/* Reads "name=1,2,4" (commas may arrive as %2C) into out. Returns how many
+ * numbers, or 0 if the list is missing, malformed or longer than max. */
+static int param_list(const char *query, const char *name, int *out, int max)
 {
-    char body[512];
-    pthread_mutex_lock(&state_lock);
-    int n = snprintf(body, sizeof body,
-                     "{\"running\":%d,\"stage\":%d,\"elapsed\":%.6f,\"tasks\":%ld,"
-                     "\"us\":%ld,\"workers\":%ld,\"seconds\":[%.6f,%.6f,%.6f]}",
-                     bench.running, bench.stage,
-                     bench.running ? now() - bench.stage_started : 0, bench.tasks,
-                     bench.us, bench.workers, bench.seconds[0], bench.seconds[1],
-                     bench.seconds[2]);
-    pthread_mutex_unlock(&state_lock);
-    respond(s, 200, "application/json", body, (size_t)n);
+    size_t len = strlen(name);
+    for (const char *p = query; p && *p; p = strchr(p, '&')) {
+        if (*p == '&')
+            p++;
+        if (strncmp(p, name, len) != 0 || p[len] != '=')
+            continue;
+        p += len + 1;
+        for (int n = 0; n < max;) {
+            char *end;
+            long v = strtol(p, &end, 10);
+            if (end == p || v < 0 || v > 1000000)
+                return 0;
+            out[n++] = (int)v;
+            if (*end == '&' || *end == '\0')
+                return n;
+            if (*end == ',')
+                p = end + 1;
+            else if (strncmp(end, "%2C", 3) == 0 || strncmp(end, "%2c", 3) == 0)
+                p = end + 3;
+            else
+                return 0;
+        }
+        return 0;
+    }
+    return 0;
 }
 
-static void post_bench(sock s, int tasks, int us, int workers)
+static void post_sweep(sock s, const char *query)
 {
-    if ((long long)tasks * us > 5000000) {
-        respond_text(s, 400, "Too much work: at most 5 s of sequential time.");
+    int ok = 1;
+    sweep_config c;
+    c.tasks = param(query, "tasks", 1, SWEEP_MAX_TASKS, &ok);
+    c.ms = param(query, "ms", 1, SWEEP_MAX_MS, &ok);
+    c.cpu = param(query, "cpu", 0, 1, &ok);
+    c.nruns = param_list(query, "workers", c.workers, SWEEP_MAX_RUNS);
+    if (!ok || !sweep_valid(&c)) {
+        respond_text(s, 400, "A value is missing or out of range.");
         return;
     }
-    if (sim_reserve() != 0) {
-        respond_text(s, 409, "The live pool is busy, which would spoil the timing. "
-                             "Let it finish (or stop automatic mode) first.");
-        return;
-    }
+    /* Tests running at the same time would spoil the timing. */
     pthread_mutex_lock(&state_lock);
-    int rc = -1;
-    if (!tests.running) { /* sim_reserve allows only one benchmark at a time */
-        memset(&bench, 0, sizeof bench);
-        bench.running = 1;
-        bench.tasks = tasks;
-        bench.us = us;
-        bench.workers = workers;
-        bench.stage_started = now();
-        rc = spawn(bench_main);
-        if (rc != 0)
-            bench.running = 0;
-    }
+    int rc = tests.running ? -1 : sweep_start(c);
     pthread_mutex_unlock(&state_lock);
-    if (rc != 0)
-        sim_release();
     respond_rc(s, rc);
 }
 
@@ -284,7 +259,7 @@ static void post_tests(sock s)
 {
     pthread_mutex_lock(&state_lock);
     int rc = -1;
-    if (!tests.running && !bench.running) {
+    if (!tests.running && !sweep_running()) {
         tests.running = 1;
         tests.finished = 0;
         rc = spawn(tests_main);
@@ -295,25 +270,19 @@ static void post_tests(sock s)
     respond_rc(s, rc);
 }
 
-static void handle_get(sock s, const char *path, const char *query)
+static void handle_get(sock s, const char *path)
 {
-    int ok = 1;
     if (strcmp(path, "/") == 0) {
         respond_file(s, "ui/index.html", "text/html; charset=utf-8");
-    } else if (strcmp(path, "/results/bench.csv") == 0) {
-        respond_file(s, "results/bench.csv", "text/csv");
     } else if (strcmp(path, "/api/test.log") == 0) {
         respond_file(s, "build/test.log", "text/plain; charset=utf-8");
-    } else if (strcmp(path, "/api/state") == 0) {
-        int since = param(query, "since", 0, 2000000000, &ok);
-        char *body = sim_json(ok ? since : 0);
+    } else if (strcmp(path, "/api/sweep") == 0) {
+        char *body = sweep_json();
         if (body)
             respond(s, 200, "application/json", body, strlen(body));
         else
             respond_text(s, 500, "out of memory");
         free(body);
-    } else if (strcmp(path, "/api/bench") == 0) {
-        get_bench(s);
     } else if (strcmp(path, "/api/tests") == 0) {
         get_tests(s);
     } else {
@@ -323,68 +292,18 @@ static void handle_get(sock s, const char *path, const char *query)
 
 static void handle_post(sock s, const char *path, const char *query)
 {
-    int ok = 1;
-    if (strcmp(path, "/api/add") == 0) {
-        int n = param(query, "n", 1, SIM_MAX_ADD, &ok);
-        if (ok) {
-            respond_rc(s, sim_add(n));
-            return;
-        }
-    } else if (strcmp(path, "/api/set") == 0) {
-        sim_settings v;
-        v.cpu = param(query, "cpu", 0, 1, &ok);
-        v.ms = param(query, "ms", 5, 5000, &ok);
-        v.try_only = param(query, "try", 0, 1, &ok);
-        v.automatic = param(query, "auto", 0, 1, &ok);
-        v.rate = param(query, "rate", 1, 50, &ok);
-        if (ok) {
-            respond_rc(s, sim_set(v));
-            return;
-        }
-    } else if (strcmp(path, "/api/restart") == 0) {
-        sim_config c;
-        c.workers = param(query, "workers", 1, SIM_MAX_WORKERS, &ok);
-        c.capacity = param(query, "capacity", 1, SIM_MAX_CAPACITY, &ok);
-        c.producers = param(query, "producers", 1, SIM_MAX_PRODUCERS, &ok);
-        c.backend = param(query, "backend", 0, 1, &ok) ? BQ_SEMAPHORE : BQ_CONDVAR;
-        if (ok) {
-            respond_rc(s, sim_restart(c));
-            return;
-        }
-    } else if (strcmp(path, "/api/pause") == 0) {
-        int on = param(query, "on", 0, 1, &ok);
-        if (ok) {
-            respond_rc(s, sim_pause(on));
-            return;
-        }
-    } else if (strcmp(path, "/api/bench") == 0) {
-        int tasks = param(query, "tasks", 1, 10000, &ok);
-        int us = param(query, "us", 0, 100000, &ok);
-        int workers = param(query, "workers", 1, 64, &ok);
-        if (ok) {
-            post_bench(s, tasks, us, workers);
-            return;
-        }
-    } else if (strcmp(path, "/api/wait") == 0) {
-        respond_rc(s, sim_wait());
-        return;
-    } else if (strcmp(path, "/api/shutdown") == 0) {
-        respond_rc(s, sim_shutdown());
-        return;
+    if (strcmp(path, "/api/sweep") == 0) {
+        post_sweep(s, query);
     } else if (strcmp(path, "/api/tests") == 0) {
         post_tests(s);
-        return;
     } else if (strcmp(path, "/api/quit") == 0) {
         respond_text(s, 200, "ok");
         pthread_mutex_lock(&state_lock);
         quitting = 1;
         pthread_mutex_unlock(&state_lock);
-        return;
     } else {
         respond_text(s, 404, "not found");
-        return;
     }
-    respond_text(s, 400, "A value is missing or out of range.");
 }
 
 /* Reads until the blank line that ends the headers. Bodies are not used. */
@@ -437,7 +356,7 @@ static void serve(void *arg)
         if (!is_our_host(request))
             respond_text(s, 403, "wrong host");
         else if (strcmp(method, "GET") == 0)
-            handle_get(s, url, query);
+            handle_get(s, url);
         else if (strcmp(method, "POST") != 0)
             respond_text(s, 405, "method not allowed");
         else if (!strstr(request, "\r\nX-Dashboard: 1\r\n"))
@@ -501,7 +420,7 @@ static sock next_connection(sock listener)
 static int should_stop(void)
 {
     pthread_mutex_lock(&state_lock);
-    int stop = quitting || (!bench.running && !tests.running &&
+    int stop = quitting || (!sweep_running() && !tests.running &&
                             now() - last_request > IDLE_EXIT);
     pthread_mutex_unlock(&state_lock);
     return stop;
@@ -549,6 +468,15 @@ static void open_browser(void)
 int main(int argc, char **argv)
 {
     enter_project_folder(argv[0]);
+#ifdef _WIN32
+    /* Windows puts a background program without a window on its slow cores
+     * (EcoQoS), which would make the experiment's timings depend on luck. */
+    PROCESS_POWER_THROTTLING_STATE full_speed = {
+        PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        PROCESS_POWER_THROTTLING_EXECUTION_SPEED, 0};
+    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling,
+                          &full_speed, sizeof full_speed);
+#endif
     FILE *page = fopen("ui/index.html", "rb");
     if (!page)
         fail("ui/index.html not found. Keep the program in the project's build "
@@ -565,11 +493,9 @@ int main(int argc, char **argv)
         fail("No free port between 8377 and 8386.");
 
     calibrate(); /* about a second */
-    sim_init();
-    sim_config c = {4, 8, 2, BQ_CONDVAR};
     threadpool *server = tp_create(SERVER_WORKERS, 64);
-    if (!server || sim_restart(c) != 0)
-        fail("Cannot start the thread pools.");
+    if (!server)
+        fail("Cannot start the thread pool.");
 
     last_request = now();
     /* --no-browser is for testing */
@@ -584,6 +510,6 @@ int main(int argc, char **argv)
     }
     closesocket(listener);
     tp_destroy(server); /* finish the requests in progress */
-    /* The live pool may be in the middle of long tasks: let the OS end it. */
+    /* An experiment may be in the middle of long tasks: let the OS end it. */
     exit(0);
 }

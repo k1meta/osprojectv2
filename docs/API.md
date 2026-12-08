@@ -61,7 +61,7 @@ first, and returns how many. `*head` receives the queue slot of the oldest one;
 
 The tasks keep moving, so the answer may be out of date at once. A worker may
 already have run a task and freed its `arg`: only follow these pointers if that
-memory outlives the pool. The dashboard passes task numbers instead of pointers.
+memory outlives the pool.
 
 ### `void tp_destroy(threadpool *tp)`
 

@@ -23,7 +23,7 @@ else
 endif
 
 LIB   = $(BUILD)/libthreadpool.a
-PROGS = $(BUILD)/test$(EXE) $(BUILD)/test_sim$(EXE) $(BUILD)/bench$(EXE) \
+PROGS = $(BUILD)/test$(EXE) $(BUILD)/test_sweep$(EXE) $(BUILD)/bench$(EXE) \
         $(BUILD)/demo$(EXE) $(BUILD)/dashboard$(EXE)
 
 vpath %.c src tests bench examples ui
@@ -38,8 +38,8 @@ $(BUILD)/%.o: %.c | $(BUILD)
 
 # Programs that need more than their own source and the library
 $(BUILD)/bench$(EXE): $(BUILD)/strategies.o
-$(BUILD)/test_sim$(EXE): $(BUILD)/sim.o $(BUILD)/strategies.o
-$(BUILD)/dashboard$(EXE): $(BUILD)/sim.o $(BUILD)/strategies.o
+$(BUILD)/test_sweep$(EXE): $(BUILD)/sweep.o $(BUILD)/strategies.o
+$(BUILD)/dashboard$(EXE): $(BUILD)/sweep.o $(BUILD)/strategies.o
 $(BUILD)/dashboard$(EXE): LIBS = $(UI_LIBS)
 
 $(PROGS): $(BUILD)/%$(EXE): $(BUILD)/%.o $(LIB)
@@ -48,9 +48,9 @@ $(PROGS): $(BUILD)/%$(EXE): $(BUILD)/%.o $(LIB)
 $(BUILD) results:
 	$(call mkdir,$@)
 
-test: $(BUILD)/test$(EXE) $(BUILD)/test_sim$(EXE)
+test: $(BUILD)/test$(EXE) $(BUILD)/test_sweep$(EXE)
 	$(RUNNER) $(call run,$(BUILD)/test$(EXE))
-	$(RUNNER) $(call run,$(BUILD)/test_sim$(EXE))
+	$(RUNNER) $(call run,$(BUILD)/test_sweep$(EXE))
 
 # The dashboard runs build/test for its Tests tab.
 ui: $(BUILD)/dashboard$(EXE) $(BUILD)/test$(EXE)
